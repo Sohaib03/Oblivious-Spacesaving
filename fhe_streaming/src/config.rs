@@ -19,6 +19,10 @@ pub struct AlgorithmConfig {
 pub struct SimulationConfig {
     pub stream_size: usize,
     pub zipf_exponent: f64,
+    /// Fixed RNG seed so the synthetic Zipf stream is reproducible across runs.
+    /// This is required for the exact-match correctness gate (single-key baseline
+    /// vs. threshold decryption must be byte-for-byte identical).
+    pub seed: u64,
 }
 
 #[derive(Deserialize, Debug, Clone)]

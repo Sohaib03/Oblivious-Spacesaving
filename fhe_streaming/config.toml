@@ -1,13 +1,29 @@
 [system]
-num_workers = 4
-worker_threads = 32
-aggregator_threads = 64
+# NOTE: num_workers = 1 keeps the pipeline fully deterministic for the
+# exact-match correctness gate. With >1 worker the shared work-stealing
+# channel assigns items to workers nondeterministically, and because the
+# SpaceSaving merge is order-dependent the final table is not reproducible
+# across runs. Threshold FHE is independent of the worker count, so the
+# canonical baseline (docs/baseline_singlekey.txt) is captured with 1 worker.
+num_workers = 1
+worker_threads = 16
+aggregator_threads = 16
 channel_buffer_size = 10
 
 [algorithm]
-table_size_k = 10
-flush_threshold = 250
+table_size_k = 8
+flush_threshold = 25
 
 [simulation]
-stream_size = 2000
-zipf_exponent = 1.0
+# Tractable size so the FHE pipeline (and the n-of-n decryption gate) runs in
+# a couple of minutes while still producing real heavy hitters and several
+# worker->aggregator merges. seed makes the Zipf stream reproducible.
+stream_size = 80
+zipf_exponent = 1.2
+seed = 42
+
+[threshold]
+enabled           = true
+num_parties_n     = 5      # n — all n parties must participate in decryption
+threshold_k       = 5      # k — MUST equal num_parties_n in this build (n-of-n). k < n is future work.
+smudging_log2_std = 40     # std dev of per-party flooding noise = 2^value, in ciphertext-modulus units (SECURITY-CRITICAL)

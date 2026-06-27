@@ -8,7 +8,8 @@ use config::load_config;
 use logger::init_logger;
 use tfhe::prelude::*;
 use tfhe::{generate_keys, ConfigBuilder, FheUint32};
-use rand::prelude::*;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use rand_distr::{Zipf, Distribution};
 use crossbeam_channel::bounded;
 use std::thread;
@@ -16,8 +17,10 @@ use std::time::Instant;
 use log::info;
 use indicatif::{ProgressBar, ProgressStyle}; // <-- New import
 
-fn generate_zipf_stream(len: usize, max_val: u64, exponent: f64) -> Vec<u32> {
-    let mut rng = thread_rng();
+fn generate_zipf_stream(len: usize, max_val: u64, exponent: f64, seed: u64) -> Vec<u32> {
+    // Seeded RNG => the synthetic stream is identical across runs, which the
+    // exact-match correctness gate (single-key baseline vs. threshold) requires.
+    let mut rng = StdRng::seed_from_u64(seed);
     let zipf = Zipf::new(max_val, exponent).unwrap();
     (0..len).map(|_| zipf.sample(&mut rng) as u32 + 1).collect()
 }
@@ -33,7 +36,12 @@ fn main() {
         .build();
     let (client_key, server_key) = generate_keys(tfhe_config);
 
-    let stream = generate_zipf_stream(config.simulation.stream_size, 50, config.simulation.zipf_exponent);
+    let stream = generate_zipf_stream(
+        config.simulation.stream_size,
+        50,
+        config.simulation.zipf_exponent,
+        config.simulation.seed,
+    );
 
     let (stream_tx, stream_rx) = bounded(config.system.channel_buffer_size);
     let (flush_tx, flush_rx) = bounded(config.system.channel_buffer_size);
@@ -91,12 +99,22 @@ fn main() {
 
     info!("Pipeline complete in {:.2?}. Decrypting results...", total_time);
     
+    // Decrypt every bucket, then print in a canonical order (count desc, then id)
+    // so the baseline file is stable and the exact-match gate is order-independent.
+    let mut results: Vec<(u32, u16)> = final_state
+        .buckets
+        .iter()
+        .map(|bucket| {
+            let id: u32 = bucket.id.decrypt(&client_key);
+            let count: u16 = bucket.count.decrypt(&client_key);
+            (id, count)
+        })
+        .filter(|(id, _)| *id != 0)
+        .collect();
+    results.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
     println!("\n{:=^40}", " FINAL RESULTS ");
-    for bucket in final_state.buckets {
-        let id: u32 = bucket.id.decrypt(&client_key);
-        let count: u16 = bucket.count.decrypt(&client_key);
-        if id != 0 {
-            println!("ID: {:<5} | Count: {}", id, count);
-        }
+    for (id, count) in &results {
+        println!("ID: {:<5} | Count: {}", id, count);
     }
 }
