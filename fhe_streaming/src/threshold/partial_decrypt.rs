@@ -225,7 +225,7 @@ mod tests {
     /// Phase 5a: manual raw-LWE decryption reproduces `ClientKey::decrypt` exactly.
     #[test]
     fn phase5a_raw_lwe_matches_clientkey() {
-        let (ck, ra, rb) = fixture(0x1234_5678 % (1 << 30), 678);
+        let (ck, ra, rb) = fixture(0x1234_5678, 678);
         let s = keygen::extract_decryption_lwe_key(&ck);
 
         let id_ck: u32 = ra.decrypt(&ck);
