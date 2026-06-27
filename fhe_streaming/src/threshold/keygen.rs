@@ -27,10 +27,6 @@
 //! `shortint::ClientKey::encryption_key()`, which is by construction the exact key
 //! `ClientKey::decrypt` uses.
 
-// Production entry points (deal_shares / extract_decryption_lwe_key) are wired
-// into main.rs in Phase 4; until then they are only exercised by unit tests.
-#![allow(dead_code)]
-
 use crate::threshold::sharing::{self, SecretKeyShare};
 use rand::Rng;
 use tfhe::ClientKey;

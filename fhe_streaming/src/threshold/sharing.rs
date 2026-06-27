@@ -18,8 +18,6 @@
 //! secret-sharing scheme (Boneh et al., *Threshold Cryptosystems from Threshold
 //! FHE*, CRYPTO 2018). This is intentionally out of scope.
 
-#![allow(dead_code)] // some helpers are wired in by later phases / used only in tests
-
 use rand::Rng;
 
 /// One party's additive share of the LWE secret key over `Z_q` (q = 2^64).
@@ -46,6 +44,9 @@ pub fn share<R: Rng>(secret: &[u64], n: usize, rng: &mut R) -> Vec<SecretKeyShar
         .map(|i| SecretKeyShare { party_index: i, coeffs: vec![0u64; len] })
         .collect();
 
+    // Index over coefficient positions: each j touches every party's coeffs[j],
+    // so a range loop is the clearest expression here.
+    #[allow(clippy::needless_range_loop)]
     for j in 0..len {
         let mut acc = 0u64;
         // First n-1 shares are uniform random in Z_q, independent of the secret.

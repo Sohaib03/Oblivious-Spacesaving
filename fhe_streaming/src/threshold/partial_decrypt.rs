@@ -24,8 +24,6 @@
 //! `⟨a, share⟩` term, which randomizes the phase → garbage. Hence all `n` are
 //! required.
 
-#![allow(dead_code)] // production entry points are wired in by Phase 4; some are test-only
-
 use crate::threshold::sharing::SecretKeyShare;
 use rand::Rng;
 use rand_distr::{Distribution, Normal};
@@ -109,6 +107,18 @@ fn decrypt_radix_threshold<R: Rng>(
     smudging_log2_std: u32,
     rng: &mut R,
 ) -> u64 {
+    // The combiner must receive each distinct party's share exactly once; in a
+    // networked deployment this is where duplicate / missing partials are caught.
+    debug_assert!(
+        {
+            let mut idx: Vec<usize> = parties.iter().map(|p| p.party_index).collect();
+            idx.sort_unstable();
+            idx.dedup();
+            idx.len() == parties.len()
+        },
+        "threshold decryption requires distinct party shares"
+    );
+
     let msgs: Vec<u64> = radix
         .blocks()
         .iter()

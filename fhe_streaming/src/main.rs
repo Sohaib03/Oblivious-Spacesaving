@@ -8,7 +8,9 @@ mod threshold;
 use config::load_config;
 use logger::init_logger;
 use tfhe::prelude::*;
-use tfhe::{generate_keys, ConfigBuilder, FheUint32};
+use tfhe::{generate_keys, ConfigBuilder, FheUint32, PublicKey};
+use threshold::keygen::deal_shares;
+use threshold::partial_decrypt::{threshold_decrypt_u16, threshold_decrypt_u32};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rand_distr::{Zipf, Distribution};
@@ -36,6 +38,34 @@ fn main() {
         .use_custom_parameters(tfhe::shortint::parameters::PARAM_MESSAGE_2_CARRY_2_KS_PBS)
         .build();
     let (client_key, server_key) = generate_keys(tfhe_config);
+
+    // --- Threshold key setup (trusted-dealer DKG simulation) ---
+    // Threshold FHE changes *decryption only*: the server_key passed to the
+    // workers/aggregator below is unchanged, so the homomorphic hot path is
+    // byte-for-byte identical to the single-key build. We additionally derive a
+    // classical shared PublicKey for encryption and n additive shares of the
+    // secret key for decryption. When disabled, the original single-key path
+    // (encrypt + decrypt with the client_key) runs unchanged.
+    let threshold_enabled = config.threshold.enabled;
+    let public_key = if threshold_enabled {
+        info!(
+            "Threshold FHE ENABLED: {}-of-{} (smudging std 2^{}). Deriving shared \
+             public key and secret-key shares via trusted dealer.",
+            config.threshold.threshold_k,
+            config.threshold.num_parties_n,
+            config.threshold.smudging_log2_std
+        );
+        Some(PublicKey::new(&client_key))
+    } else {
+        info!("Threshold FHE disabled: running original single-key path.");
+        None
+    };
+    let shares = if threshold_enabled {
+        let mut keygen_rng = StdRng::seed_from_u64(config.simulation.seed);
+        deal_shares(&client_key, config.threshold.num_parties_n, &mut keygen_rng)
+    } else {
+        Vec::new()
+    };
 
     let stream = generate_zipf_stream(
         config.simulation.stream_size,
@@ -81,7 +111,13 @@ fn main() {
     let start_time = Instant::now();
     
     for &item in &stream {
-        let enc_item = FheUint32::encrypt(item, &client_key);
+        // Encrypt under the shared classical PublicKey in threshold mode; under
+        // the secret client_key in the original single-key mode. Either way the
+        // ciphertext type and everything downstream is identical.
+        let enc_item = match &public_key {
+            Some(pk) => FheUint32::try_encrypt(item, pk).unwrap(),
+            None => FheUint32::encrypt(item, &client_key),
+        };
         stream_tx.send(enc_item).unwrap();
     }
     
@@ -100,18 +136,38 @@ fn main() {
 
     info!("Pipeline complete in {:.2?}. Decrypting results...", total_time);
     
-    // Decrypt every bucket, then print in a canonical order (count desc, then id)
-    // so the baseline file is stable and the exact-match gate is order-independent.
-    let mut results: Vec<(u32, u16)> = final_state
-        .buckets
-        .iter()
-        .map(|bucket| {
-            let id: u32 = bucket.id.decrypt(&client_key);
-            let count: u16 = bucket.count.decrypt(&client_key);
-            (id, count)
-        })
-        .filter(|(id, _)| *id != 0)
-        .collect();
+    // Decrypt every bucket. In threshold mode this goes through the n-of-n
+    // partial-decryption protocol (each party contributes a smudged partial; the
+    // combiner sums them) — no full key is ever reconstructed. In single-key mode
+    // it uses the client_key directly. Then print in a canonical order
+    // (count desc, then id) so the baseline file is stable.
+    let mut results: Vec<(u32, u16)> = if threshold_enabled {
+        // Smudging noise is designed to cancel under rounding, so the decoded
+        // plaintext is independent of this RNG; we still seed it for reproducibility.
+        let mut decrypt_rng = StdRng::seed_from_u64(config.simulation.seed ^ 0x00D3_C0DE);
+        let smudge = config.threshold.smudging_log2_std;
+        final_state
+            .buckets
+            .iter()
+            .map(|bucket| {
+                let id = threshold_decrypt_u32(&bucket.id, &shares, smudge, &mut decrypt_rng);
+                let count = threshold_decrypt_u16(&bucket.count, &shares, smudge, &mut decrypt_rng);
+                (id, count)
+            })
+            .filter(|(id, _)| *id != 0)
+            .collect()
+    } else {
+        final_state
+            .buckets
+            .iter()
+            .map(|bucket| {
+                let id: u32 = bucket.id.decrypt(&client_key);
+                let count: u16 = bucket.count.decrypt(&client_key);
+                (id, count)
+            })
+            .filter(|(id, _)| *id != 0)
+            .collect()
+    };
     results.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
     println!("\n{:=^40}", " FINAL RESULTS ");
