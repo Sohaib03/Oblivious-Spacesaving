@@ -3,6 +3,7 @@ mod logger;
 mod types;
 mod worker;
 mod aggregator;
+mod threshold;
 
 use config::load_config;
 use logger::init_logger;
