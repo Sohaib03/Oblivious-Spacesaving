@@ -299,3 +299,150 @@ mod integration {
         }
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::threshold::keygen::deal_shares;
+    use crate::threshold::partial_decrypt::{threshold_decrypt_u16, threshold_decrypt_u32};
+    use crossbeam_channel::bounded;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Run only the homomorphic hot path (workers + aggregator) on a *pre-encrypted*
+    /// stream — encryption is excluded so we measure the merge in isolation. This is
+    /// what must be invariant between single-key and threshold builds: the inputs
+    /// are computationally equivalent (every block is bootstrapped on first use) and
+    /// the code/params are identical.
+    fn run_hot_path(
+        config: &AppConfig,
+        server_key: &ServerKey,
+        items: Vec<FheUint32>,
+    ) -> (types::ParentState, Duration) {
+        let (stream_tx, stream_rx) = bounded::<FheUint32>(config.system.channel_buffer_size);
+        let (flush_tx, flush_rx) = bounded(config.system.channel_buffer_size);
+
+        let sk_agg = server_key.clone();
+        let cfg_agg = config.clone();
+        let aggregator_handle =
+            thread::spawn(move || aggregator::spawn_aggregator(cfg_agg, sk_agg, flush_rx));
+
+        let pb = ProgressBar::hidden();
+        let mut worker_handles = vec![];
+        for w_id in 0..config.system.num_workers {
+            let rx = stream_rx.clone();
+            let tx = flush_tx.clone();
+            let sk = server_key.clone();
+            let cfg = config.clone();
+            let pb_clone = pb.clone();
+            worker_handles
+                .push(thread::spawn(move || worker::spawn_worker(w_id, cfg, sk, rx, tx, pb_clone)));
+        }
+        drop(flush_tx);
+
+        let t = Instant::now();
+        for item in items {
+            stream_tx.send(item).unwrap();
+        }
+        drop(stream_tx);
+        for h in worker_handles {
+            h.join().unwrap();
+        }
+        let state = aggregator_handle.join().unwrap();
+        (state, t.elapsed())
+    }
+
+    /// Phase 7 benchmark. Reports (1) homomorphic hot-path (merge) invariance,
+    /// (2) ingestion (encryption) cost single-key vs public-key, (3) n-of-n
+    /// decryption overhead, (4) parameter invariance. Ignored by default; run with:
+    ///   cargo test --release -- --ignored --nocapture bench_threshold_vs_singlekey
+    #[test]
+    #[ignore = "benchmark (processes the stream twice, minutes); run with --ignored --nocapture"]
+    fn bench_threshold_vs_singlekey() {
+        let config = load_config();
+        let tfhe_config = ConfigBuilder::default()
+            .use_custom_parameters(tfhe::shortint::parameters::PARAM_MESSAGE_2_CARRY_2_KS_PBS)
+            .build();
+
+        let key_t = Instant::now();
+        let (ck, sk) = generate_keys(tfhe_config);
+        let keygen_time = key_t.elapsed();
+        let pk_t = Instant::now();
+        let pk = PublicKey::new(&ck);
+        let pubkey_time = pk_t.elapsed();
+
+        let stream = generate_zipf_stream(
+            config.simulation.stream_size,
+            50,
+            config.simulation.zipf_exponent,
+            config.simulation.seed,
+        );
+
+        // --- Ingestion: encrypt the whole stream each way, timed separately. ---
+        let t = Instant::now();
+        let enc_single: Vec<FheUint32> =
+            stream.iter().map(|&x| FheUint32::encrypt(x, &ck)).collect();
+        let ingest_single = t.elapsed();
+
+        let t = Instant::now();
+        let enc_public: Vec<FheUint32> =
+            stream.iter().map(|&x| FheUint32::try_encrypt(x, &pk).unwrap()).collect();
+        let ingest_public = t.elapsed();
+
+        // --- Hot path: process each pre-encrypted stream (encryption excluded). ---
+        let (_s1, hot_single) = run_hot_path(&config, &sk, enc_single);
+        let (state_thr, hot_threshold) = run_hot_path(&config, &sk, enc_public);
+
+        // --- Decryption overhead on the final k buckets (avg over reps). ---
+        let buckets = &state_thr.buckets;
+        let reps = 50u32;
+        let t = Instant::now();
+        for _ in 0..reps {
+            for b in buckets {
+                let _: u32 = b.id.decrypt(&ck);
+                let _: u16 = b.count.decrypt(&ck);
+            }
+        }
+        let dec_single = t.elapsed() / reps;
+
+        let smudge = config.threshold.smudging_log2_std;
+        let mut dec_threshold = Vec::new();
+        for n in [3usize, 5, 7] {
+            let mut rng = StdRng::seed_from_u64(7);
+            let shares = deal_shares(&ck, n, &mut rng);
+            let t = Instant::now();
+            for _ in 0..reps {
+                for b in buckets {
+                    let _ = threshold_decrypt_u32(&b.id, &shares, smudge, &mut rng);
+                    let _ = threshold_decrypt_u16(&b.count, &shares, smudge, &mut rng);
+                }
+            }
+            dec_threshold.push((n, t.elapsed() / reps));
+        }
+
+        let n_items = config.simulation.stream_size as u32;
+        println!("\n==== THRESHOLD BENCHMARK ====");
+        println!(
+            "config: workers={}, k={}, stream={}, seed={}, smudging=2^{}",
+            config.system.num_workers,
+            config.algorithm.table_size_k,
+            config.simulation.stream_size,
+            config.simulation.seed,
+            smudge
+        );
+        println!("one-time setup: generate_keys {keygen_time:?}, PublicKey::new {pubkey_time:?}");
+        println!("[1] Homomorphic hot path (workers + aggregator), pre-encrypted:");
+        println!("    single-key inputs : {hot_single:?}");
+        println!("    public-key inputs : {hot_threshold:?}");
+        println!("[2] Ingestion (encrypt {n_items} items):");
+        println!("    secret-key : {ingest_single:?}  ({:?}/item)", ingest_single / n_items);
+        println!("    public-key : {ingest_public:?}  ({:?}/item)", ingest_public / n_items);
+        println!("[3] Decrypt {} final buckets (avg of {reps}):", buckets.len());
+        println!("    single-key : {dec_single:?}");
+        for (n, d) in &dec_threshold {
+            let mult = d.as_secs_f64() / dec_single.as_secs_f64();
+            println!("    n={n}        : {d:?}  ({mult:.1}x single-key)");
+        }
+        println!("[4] parameters : PARAM_MESSAGE_2_CARRY_2_KS_PBS (UNCHANGED)");
+    }
+}
